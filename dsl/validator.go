@@ -80,6 +80,52 @@ func Validate(
 				}
 			}
 		}
+
+		// Validate egress rules reference known services.
+		for _, eg := range env.Network.Egress {
+			if arch.FindService(eg.Service) == nil {
+				add(fmt.Sprintf("network.egress[%s]", eg.Service),
+					"egress rule references unknown service %q", eg.Service)
+			}
+		}
+
+		// Validate network policies reference known services.
+		for _, p := range env.Network.Policies {
+			if arch.FindService(p.From) == nil {
+				add(fmt.Sprintf("network.policies[from=%s]", p.From),
+					"network policy references unknown source service %q", p.From)
+			}
+			for _, to := range p.To {
+				if arch.FindService(to) == nil {
+					add(fmt.Sprintf("network.policies[from=%s].to", p.From),
+						"network policy references unknown destination service %q", to)
+				}
+			}
+		}
+	}
+
+	// Validate binding connection requirements reference known dependencies.
+	depNames := make(map[string]bool, len(env.Dependencies))
+	for _, dep := range env.Dependencies {
+		depNames[dep.Name] = true
+	}
+	for _, b := range env.Bindings {
+		for _, r := range b.Requires {
+			if !depNames[r.Dependency] {
+				add(fmt.Sprintf("bindings[%s].requires", b.Service),
+					"connection requirement references unknown dependency %q", r.Dependency)
+			}
+		}
+	}
+
+	// Validate consumes references in architecture point to known services or dependencies.
+	for _, svc := range arch.Services {
+		for _, c := range svc.Consumes {
+			if arch.FindService(c.Service) == nil && !depNames[c.Service] {
+				add(fmt.Sprintf("services[%s].consumes", svc.Name),
+					"consumes references unknown service or dependency %q", c.Service)
+			}
+		}
 	}
 
 	return errs

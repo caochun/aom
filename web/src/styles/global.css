@@ -1,0 +1,56 @@
+/* AOM 自主运维控制中心 — 浅色主题 */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+body {
+  background: #f8fafc;
+  color: #1e293b;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  overflow: hidden;
+  height: 100vh;
+}
+
+#root { height: 100%; }
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+
+/* Status colors */
+.status-healthy { color: #16a34a; }
+.status-warning { color: #ca8a04; }
+.status-critical { color: #dc2626; }
+.status-unknown { color: #94a3b8; }
+
+/* Topology SVG */
+.topo-wrap { cursor: grab; user-select: none; }
+.topo-wrap:active { cursor: grabbing; }
+
+/* Transitions */
+.view-enter { animation: fadeIn 0.15s ease-out; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+/* Card */
+.card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+}
+.card:hover {
+  border-color: #93c5fd;
+}
+
+/* Select dropdown */
+select {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  color: #1e293b;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 13px;
+  outline: none;
+}
+select:focus { border-color: #3b82f6; }

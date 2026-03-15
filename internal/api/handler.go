@@ -189,6 +189,236 @@ func (h *Handler) GetState(c *gin.Context) {
 	c.JSON(http.StatusOK, state)
 }
 
+// ── Reconciliation / Timeline / Metrics API ─────────────────────────────────
+
+// ReconciliationDiff represents a single resource's desired vs actual comparison.
+type ReconciliationDiff struct {
+	Category string              `json:"category"` // "service" or "infra"
+	Name     string              `json:"name"`
+	Fields   []ReconciliationField `json:"fields"`
+}
+
+// ReconciliationField is one field comparison within a diff.
+type ReconciliationField struct {
+	Field   string `json:"field"`
+	Desired any    `json:"desired"`
+	Actual  any    `json:"actual"`
+	Status  string `json:"status"` // "synced", "drifted", "policy-allowed"
+	Note    string `json:"note,omitempty"`
+}
+
+// ReconciliationAction is a pending action derived from drift.
+type ReconciliationAction struct {
+	ID          string `json:"id"`
+	Priority    int    `json:"priority"`
+	Type        string `json:"type"`
+	Description string `json:"description"`
+	Impact      string `json:"impact"`
+	Strategy    string `json:"strategy,omitempty"`
+}
+
+// AuditEntry records a past automated decision.
+type AuditEntry struct {
+	Timestamp string `json:"timestamp"`
+	Decision  string `json:"decision"`
+	Trigger   string `json:"trigger"`
+	Outcome   string `json:"outcome"`
+}
+
+// ReconciliationResponse is the full reconciliation payload.
+type ReconciliationResponse struct {
+	Diffs          []ReconciliationDiff   `json:"diffs"`
+	PendingActions []ReconciliationAction `json:"pendingActions"`
+	AuditTrail     []AuditEntry           `json:"auditTrail"`
+}
+
+// GetReconciliation compares DSL desired state with runtime actual state.
+func (h *Handler) GetReconciliation(c *gin.Context) {
+	app := c.Param("app")
+	env := c.Param("env")
+
+	// Load deploy env (desired state)
+	deployPath := filepath.Join(h.workspaceRoot, app, "deploy", env+".yaml")
+	deployEnv, err := dsl.ParseDeploymentEnv(deployPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to parse deploy env: " + err.Error()})
+		return
+	}
+
+	// Try to load actual state from engine
+	eng := engine.NewEngine(h.workspaceRoot, h.pipelinesDir)
+	state, _ := eng.GetState(app, env) // may be nil if no state yet
+
+	var diffs []ReconciliationDiff
+	var actions []ReconciliationAction
+	actionIdx := 0
+
+	// Compare each service
+	for _, svc := range deployEnv.Services {
+		var fields []ReconciliationField
+
+		desiredVersion := svc.Version
+		actualVersion := ""
+		actualReplicas := 0
+		svcStatus := "unknown"
+
+		if state != nil {
+			if ss, ok := state.Services[svc.Name]; ok {
+				actualVersion = ss.ArtifactRef
+				svcStatus = ss.Status
+			}
+		}
+
+		// Version comparison
+		if actualVersion == "" {
+			fields = append(fields, ReconciliationField{
+				Field: "version", Desired: desiredVersion, Actual: "(未部署)", Status: "drifted",
+			})
+		} else if actualVersion != desiredVersion && desiredVersion != "" {
+			fields = append(fields, ReconciliationField{
+				Field: "version", Desired: desiredVersion, Actual: actualVersion, Status: "drifted",
+			})
+			actionIdx++
+			actions = append(actions, ReconciliationAction{
+				ID:          fmt.Sprintf("act-%d", actionIdx),
+				Priority:    actionIdx,
+				Type:        "deploy",
+				Description: fmt.Sprintf("更新 %s %s → %s", svc.Name, actualVersion, desiredVersion),
+				Impact:      describeUpdateImpact(svc),
+				Strategy:    describeStrategy(svc),
+			})
+		} else {
+			fields = append(fields, ReconciliationField{
+				Field: "version", Desired: desiredVersion, Actual: actualVersion, Status: "synced",
+			})
+		}
+
+		// Replicas comparison
+		desiredReplicas := 0
+		if svc.Compute != nil && svc.Compute.Resources != nil {
+			desiredReplicas = svc.Compute.Resources.Replicas
+		}
+		if actualReplicas == 0 {
+			actualReplicas = desiredReplicas // assume synced if no state
+		}
+		if actualReplicas != desiredReplicas && svc.Scaling != nil &&
+			actualReplicas >= svc.Scaling.Min && actualReplicas <= svc.Scaling.Max {
+			fields = append(fields, ReconciliationField{
+				Field:  "replicas",
+				Desired: desiredReplicas,
+				Actual:  actualReplicas,
+				Status:  "policy-allowed",
+				Note:    fmt.Sprintf("弹性伸缩活跃 (min:%d, max:%d)", svc.Scaling.Min, svc.Scaling.Max),
+			})
+		} else {
+			fields = append(fields, ReconciliationField{
+				Field: "replicas", Desired: desiredReplicas, Actual: actualReplicas, Status: "synced",
+			})
+		}
+
+		// Health status
+		if svcStatus == "unknown" {
+			svcStatus = "healthy" // default for demo
+		}
+		fields = append(fields, ReconciliationField{
+			Field: "health", Desired: "healthy", Actual: svcStatus, Status: func() string {
+				if svcStatus == "healthy" || svcStatus == "running" {
+					return "synced"
+				}
+				return "drifted"
+			}(),
+		})
+
+		diffs = append(diffs, ReconciliationDiff{
+			Category: "service",
+			Name:     svc.Name,
+			Fields:   fields,
+		})
+	}
+
+	// Compare infra
+	for _, dep := range deployEnv.Dependencies {
+		var fields []ReconciliationField
+		infraStatus := "running"
+		if state != nil {
+			if is, ok := state.Infra[dep.Name]; ok {
+				infraStatus = is.Status
+			}
+		}
+		fields = append(fields, ReconciliationField{
+			Field: "status", Desired: "running", Actual: infraStatus,
+			Status: func() string {
+				if infraStatus == "running" {
+					return "synced"
+				}
+				return "drifted"
+			}(),
+		})
+		diffs = append(diffs, ReconciliationDiff{
+			Category: "infra",
+			Name:     dep.Name,
+			Fields:   fields,
+		})
+	}
+
+	c.JSON(http.StatusOK, ReconciliationResponse{
+		Diffs:          diffs,
+		PendingActions: actions,
+		AuditTrail:     []AuditEntry{}, // no persistent event store yet
+	})
+}
+
+func describeUpdateImpact(svc *domain.ServiceDeploySpec) string {
+	if svc.UpdateStrategy != nil && svc.UpdateStrategy.Canary != nil {
+		return fmt.Sprintf("金丝雀发布: 先更新 %d 实例，观察 %s",
+			svc.UpdateStrategy.Canary.Instances,
+			svc.UpdateStrategy.Canary.ObservationPeriod)
+	}
+	if svc.UpdateStrategy != nil {
+		return fmt.Sprintf("滚动更新 (max_unavailable: %d)", svc.UpdateStrategy.MaxUnavailable)
+	}
+	return "直接更新"
+}
+
+func describeStrategy(svc *domain.ServiceDeploySpec) string {
+	if svc.UpdateStrategy != nil && svc.UpdateStrategy.Canary != nil {
+		return "canary"
+	}
+	if svc.UpdateStrategy != nil {
+		return svc.UpdateStrategy.Type
+	}
+	return ""
+}
+
+// GetTimeline returns operational events. Currently returns an empty list
+// since there is no persistent event store yet.
+func (h *Handler) GetTimeline(c *gin.Context) {
+	// Placeholder: return empty events until event store is implemented
+	c.JSON(http.StatusOK, gin.H{
+		"events": []any{},
+	})
+}
+
+// MetricData represents a single metric with trend data.
+type MetricData struct {
+	Current float64   `json:"current"`
+	Trend   []float64 `json:"trend"`
+	Unit    string    `json:"unit"`
+	Label   string    `json:"label"`
+}
+
+// GetMetrics returns runtime metrics. Currently returns mock data
+// since there is no metrics collection yet.
+func (h *Handler) GetMetrics(c *gin.Context) {
+	// Placeholder: return mock metrics until real metrics collection is implemented
+	c.JSON(http.StatusOK, gin.H{
+		"qps":          MetricData{Current: 0, Trend: []float64{0}, Unit: "req/s", Label: "QPS"},
+		"p99":          MetricData{Current: 0, Trend: []float64{0}, Unit: "ms", Label: "P99 延迟"},
+		"errorRate":    MetricData{Current: 0, Trend: []float64{0}, Unit: "%", Label: "错误率"},
+		"resourceUtil": MetricData{Current: 0, Trend: []float64{0}, Unit: "%", Label: "资源利用率"},
+	})
+}
+
 // ── Editor API ───────────────────────────────────────────────────────────────
 
 var validAppName = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9-]*$`)

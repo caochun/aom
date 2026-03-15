@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"os"
 	"path/filepath"
 
 	"github.com/gin-gonic/gin"
@@ -39,21 +40,39 @@ func SetupRouter(handler *Handler, webRoot string) *gin.Engine {
 		v1.POST("/plan", handler.GetPlan)
 		v1.POST("/apply", handler.PostApply)
 		v1.GET("/state", handler.GetState)
+		v1.GET("/apps/:app/envs/:env/reconciliation", handler.GetReconciliation)
+		v1.GET("/apps/:app/envs/:env/timeline", handler.GetTimeline)
+		v1.GET("/apps/:app/envs/:env/metrics", handler.GetMetrics)
+
+		// Change management
+		v1.GET("/apps/:app/changes", handler.ListChanges)
+		v1.POST("/apps/:app/changes", handler.CreateChange)
+		v1.GET("/apps/:app/changes/:id", handler.GetChange)
+		v1.PUT("/apps/:app/changes/:id", handler.UpdateChange)
+		v1.POST("/apps/:app/changes/:id/submit", handler.SubmitChange)
+		v1.POST("/apps/:app/changes/:id/approve", handler.ApproveChange)
+		v1.POST("/apps/:app/changes/:id/reject", handler.RejectChange)
+		v1.POST("/apps/:app/changes/:id/apply", handler.ApplyChange)
+		v1.POST("/apps/:app/changes/:id/verify", handler.VerifyChange)
+		v1.POST("/apps/:app/changes/:id/comments", handler.AddComment)
 	}
 
-	// Serve static files (plain HTML/JS/CSS, no build step)
+	// Serve static files (Vite build output or dev fallback)
 	if webRoot != "" {
-		r.StaticFile("/", filepath.Join(webRoot, "index.html"))
-		r.StaticFile("/app.js", filepath.Join(webRoot, "app.js"))
-		r.StaticFile("/editor-shared.js", filepath.Join(webRoot, "editor-shared.js"))
-		r.StaticFile("/arch-editor.js", filepath.Join(webRoot, "arch-editor.js"))
-		r.StaticFile("/deploy-editor.js", filepath.Join(webRoot, "deploy-editor.js"))
-		r.StaticFile("/favicon.ico", filepath.Join(webRoot, "favicon.ico"))
-
-		// Fallback: serve index.html for any non-API route
-		r.NoRoute(func(c *gin.Context) {
-			c.File(filepath.Join(webRoot, "index.html"))
-		})
+		// Try Vite dist/ first, fallback to webRoot
+		distDir := filepath.Join(webRoot, "dist")
+		if _, err := os.Stat(distDir); err == nil {
+			r.Static("/assets", filepath.Join(distDir, "assets"))
+			r.StaticFile("/favicon.ico", filepath.Join(distDir, "favicon.ico"))
+			r.NoRoute(func(c *gin.Context) {
+				c.File(filepath.Join(distDir, "index.html"))
+			})
+		} else {
+			r.StaticFile("/favicon.ico", filepath.Join(webRoot, "favicon.ico"))
+			r.NoRoute(func(c *gin.Context) {
+				c.File(filepath.Join(webRoot, "index.html"))
+			})
+		}
 	}
 
 	return r

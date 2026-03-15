@@ -22,9 +22,49 @@ type deployEnvDSL struct {
 }
 
 type serviceDeployDSL struct {
-	Name    string      `yaml:"name"`
-	Accepts string      `yaml:"accepts"`
-	Compute *computeDSL `yaml:"compute"`
+	Name           string             `yaml:"name"`
+	Accepts        string             `yaml:"accepts"`
+	Version        string             `yaml:"version,omitempty"`
+	Compute        *computeDSL        `yaml:"compute"`
+	UpdateStrategy *updateStrategyDSL `yaml:"update_strategy,omitempty"`
+	Scaling        *scalingDSL        `yaml:"scaling,omitempty"`
+	HealthCheck    *healthCheckDSL    `yaml:"health_check,omitempty"`
+}
+
+type updateStrategyDSL struct {
+	Type           string     `yaml:"type"`
+	MaxUnavailable int        `yaml:"max_unavailable,omitempty"`
+	Canary         *canaryDSL `yaml:"canary,omitempty"`
+}
+
+type canaryDSL struct {
+	Instances         int      `yaml:"instances"`
+	ObservationPeriod string   `yaml:"observation_period"`
+	RollbackOn        []string `yaml:"rollback_on,omitempty"`
+}
+
+type scalingDSL struct {
+	Min     int                `yaml:"min"`
+	Max     int                `yaml:"max"`
+	Metrics []scalingMetricDSL `yaml:"metrics,omitempty"`
+}
+
+type scalingMetricDSL struct {
+	Type   string `yaml:"type"`
+	Name   string `yaml:"name,omitempty"`
+	Target string `yaml:"target"`
+}
+
+type healthCheckDSL struct {
+	Liveness  *probeDSL `yaml:"liveness,omitempty"`
+	Readiness *probeDSL `yaml:"readiness,omitempty"`
+}
+
+type probeDSL struct {
+	HTTP             string `yaml:"http"`
+	Interval         string `yaml:"interval,omitempty"`
+	Timeout          string `yaml:"timeout,omitempty"`
+	FailureThreshold int    `yaml:"failure_threshold,omitempty"`
 }
 
 type computeDSL struct {
@@ -48,11 +88,36 @@ type volumeDSL struct {
 }
 
 type infraResDSL struct {
-	Name      string                 `yaml:"name"`
-	Type      string                 `yaml:"type"`
-	Provision *provisionDSL          `yaml:"provision"`
-	Resources *resourceDSL           `yaml:"resources"`
-	Config    map[string]interface{} `yaml:"config"`
+	Name       string                 `yaml:"name"`
+	Type       string                 `yaml:"type"`
+	Provision  *provisionDSL          `yaml:"provision"`
+	Resources  *resourceDSL           `yaml:"resources"`
+	Config     map[string]interface{} `yaml:"config"`
+	Topology   *infraTopologyDSL      `yaml:"topology,omitempty"`
+	Failover   *failoverDSL           `yaml:"failover,omitempty"`
+	Backup     *backupDSL             `yaml:"backup,omitempty"`
+	Monitoring []monitoringAlertDSL   `yaml:"monitoring,omitempty"`
+}
+
+type infraTopologyDSL struct {
+	Mode   string `yaml:"mode"`
+	Slaves int    `yaml:"slaves,omitempty"`
+}
+
+type failoverDSL struct {
+	Auto              bool   `yaml:"auto"`
+	MaxReplicationLag string `yaml:"max_replication_lag,omitempty"`
+}
+
+type backupDSL struct {
+	Schedule  string `yaml:"schedule"`
+	Retention string `yaml:"retention"`
+}
+
+type monitoringAlertDSL struct {
+	Metric    string `yaml:"metric"`
+	Threshold string `yaml:"threshold"`
+	Severity  string `yaml:"severity"`
 }
 
 type provisionDSL struct {
@@ -67,12 +132,39 @@ type provisionDSL struct {
 }
 
 type bindingDSL struct {
-	Service string            `yaml:"service"`
-	Env     map[string]string `yaml:"env"`
+	Service  string               `yaml:"service"`
+	Requires []connectionReqDSL   `yaml:"requires,omitempty"`
+	Env      map[string]string    `yaml:"env"`
+}
+
+type connectionReqDSL struct {
+	Dependency string `yaml:"dependency"`
+	Protocol   string `yaml:"protocol"`
+	Verify     string `yaml:"verify"`
+	Timeout    string `yaml:"timeout,omitempty"`
 }
 
 type networkDSL struct {
-	Ingress []ingressDSL `yaml:"ingress"`
+	Ingress  []ingressDSL      `yaml:"ingress"`
+	Egress   []egressRuleDSL   `yaml:"egress,omitempty"`
+	Policies []networkPolicyDSL `yaml:"policies,omitempty"`
+}
+
+type egressRuleDSL struct {
+	Service string            `yaml:"service"`
+	Allow   []egressTargetDSL `yaml:"allow"`
+}
+
+type egressTargetDSL struct {
+	Target   string `yaml:"target"`
+	Port     int    `yaml:"port"`
+	Protocol string `yaml:"protocol"`
+}
+
+type networkPolicyDSL struct {
+	From  string   `yaml:"from"`
+	To    []string `yaml:"to"`
+	Ports []int    `yaml:"ports"`
 }
 
 type ingressDSL struct {
@@ -140,9 +232,13 @@ func parseDeployEnvBytes(data []byte, source string) (*domain.DeploymentEnv, err
 			return nil, fmt.Errorf("%s: service %q must declare which asset type it accepts", source, s.Name)
 		}
 		env.Services = append(env.Services, &domain.ServiceDeploySpec{
-			Name:    s.Name,
-			Accepts: s.Accepts,
-			Compute: toComputeSpec(s.Compute),
+			Name:           s.Name,
+			Accepts:        s.Accepts,
+			Version:        s.Version,
+			Compute:        toComputeSpec(s.Compute),
+			UpdateStrategy: toUpdateStrategy(s.UpdateStrategy),
+			Scaling:        toScalingPolicy(s.Scaling),
+			HealthCheck:    toHealthCheck(s.HealthCheck),
 		})
 	}
 
@@ -158,19 +254,32 @@ func parseDeployEnvBytes(data []byte, source string) (*domain.DeploymentEnv, err
 			return nil, err
 		}
 		env.Dependencies = append(env.Dependencies, &domain.InfraResource{
-			Name:      dep.Name,
-			Type:      dep.Type,
-			Provision: provision,
-			Resources: toResourceSpec(dep.Resources),
-			Config:    dep.Config,
+			Name:       dep.Name,
+			Type:       dep.Type,
+			Provision:  provision,
+			Resources:  toResourceSpec(dep.Resources),
+			Config:     dep.Config,
+			Topology:   toInfraTopology(dep.Topology),
+			Failover:   toFailoverPolicy(dep.Failover),
+			Backup:     toBackupPolicy(dep.Backup),
+			Monitoring: toMonitoringAlerts(dep.Monitoring),
 		})
 	}
 
 	for _, b := range d.Bindings {
-		env.Bindings = append(env.Bindings, &domain.Binding{
+		binding := &domain.Binding{
 			Service: b.Service,
 			Env:     b.Env,
-		})
+		}
+		for _, r := range b.Requires {
+			binding.Requires = append(binding.Requires, &domain.ConnectionRequirement{
+				Dependency: r.Dependency,
+				Protocol:   r.Protocol,
+				Verify:     r.Verify,
+				Timeout:    r.Timeout,
+			})
+		}
+		env.Bindings = append(env.Bindings, binding)
 	}
 
 	if d.Network != nil {
@@ -200,6 +309,24 @@ func parseDeployEnvBytes(data []byte, source string) (*domain.DeploymentEnv, err
 			}
 			env.Network.Ingress = append(env.Network.Ingress, spec)
 		}
+		for _, eg := range d.Network.Egress {
+			rule := &domain.EgressRule{Service: eg.Service}
+			for _, t := range eg.Allow {
+				rule.Allow = append(rule.Allow, &domain.EgressTarget{
+					Target:   t.Target,
+					Port:     t.Port,
+					Protocol: t.Protocol,
+				})
+			}
+			env.Network.Egress = append(env.Network.Egress, rule)
+		}
+		for _, p := range d.Network.Policies {
+			env.Network.Policies = append(env.Network.Policies, &domain.NetworkPolicy{
+				From:  p.From,
+				To:    p.To,
+				Ports: p.Ports,
+			})
+		}
 	}
 
 	return env, nil
@@ -216,7 +343,7 @@ func WriteDeploymentEnv(path string, env *domain.DeploymentEnv) error {
 	}
 
 	for _, svc := range env.Services {
-		sd := serviceDeployDSL{Name: svc.Name, Accepts: svc.Accepts}
+		sd := serviceDeployDSL{Name: svc.Name, Accepts: svc.Accepts, Version: svc.Version}
 		if svc.Compute != nil {
 			sd.Compute = &computeDSL{
 				Type:  svc.Compute.Type,
@@ -230,6 +357,36 @@ func WriteDeploymentEnv(path string, env *domain.DeploymentEnv) error {
 			}
 			for _, v := range svc.Compute.Volumes {
 				sd.Compute.Volumes = append(sd.Compute.Volumes, volumeDSL{Name: v.Name, Size: v.Size, Mount: v.Mount})
+			}
+		}
+		if svc.UpdateStrategy != nil {
+			sd.UpdateStrategy = &updateStrategyDSL{
+				Type:           svc.UpdateStrategy.Type,
+				MaxUnavailable: svc.UpdateStrategy.MaxUnavailable,
+			}
+			if svc.UpdateStrategy.Canary != nil {
+				sd.UpdateStrategy.Canary = &canaryDSL{
+					Instances:         svc.UpdateStrategy.Canary.Instances,
+					ObservationPeriod: svc.UpdateStrategy.Canary.ObservationPeriod,
+					RollbackOn:        svc.UpdateStrategy.Canary.RollbackOn,
+				}
+			}
+		}
+		if svc.Scaling != nil {
+			sd.Scaling = &scalingDSL{Min: svc.Scaling.Min, Max: svc.Scaling.Max}
+			for _, m := range svc.Scaling.Metrics {
+				sd.Scaling.Metrics = append(sd.Scaling.Metrics, scalingMetricDSL{
+					Type: m.Type, Name: m.Name, Target: m.Target,
+				})
+			}
+		}
+		if svc.HealthCheck != nil {
+			sd.HealthCheck = &healthCheckDSL{}
+			if svc.HealthCheck.Liveness != nil {
+				sd.HealthCheck.Liveness = fromProbeSpec(svc.HealthCheck.Liveness)
+			}
+			if svc.HealthCheck.Readiness != nil {
+				sd.HealthCheck.Readiness = fromProbeSpec(svc.HealthCheck.Readiness)
 			}
 		}
 		d.Services = append(d.Services, sd)
@@ -251,14 +408,36 @@ func WriteDeploymentEnv(path string, env *domain.DeploymentEnv) error {
 				Endpoint: dep.Provision.Endpoint,
 			}
 		}
+		if dep.Topology != nil {
+			ir.Topology = &infraTopologyDSL{Mode: dep.Topology.Mode, Slaves: dep.Topology.Slaves}
+		}
+		if dep.Failover != nil {
+			ir.Failover = &failoverDSL{Auto: dep.Failover.Auto, MaxReplicationLag: dep.Failover.MaxReplicationLag}
+		}
+		if dep.Backup != nil {
+			ir.Backup = &backupDSL{Schedule: dep.Backup.Schedule, Retention: dep.Backup.Retention}
+		}
+		for _, ma := range dep.Monitoring {
+			ir.Monitoring = append(ir.Monitoring, monitoringAlertDSL{
+				Metric: ma.Metric, Threshold: ma.Threshold, Severity: ma.Severity,
+			})
+		}
 		d.Dependencies = append(d.Dependencies, ir)
 	}
 
 	for _, b := range env.Bindings {
-		d.Bindings = append(d.Bindings, bindingDSL{Service: b.Service, Env: b.Env})
+		bd := bindingDSL{Service: b.Service, Env: b.Env}
+		for _, r := range b.Requires {
+			bd.Requires = append(bd.Requires, connectionReqDSL{
+				Dependency: r.Dependency, Protocol: r.Protocol,
+				Verify: r.Verify, Timeout: r.Timeout,
+			})
+		}
+		d.Bindings = append(d.Bindings, bd)
 	}
 
-	if env.Network != nil && len(env.Network.Ingress) > 0 {
+	hasNetworkContent := env.Network != nil && (len(env.Network.Ingress) > 0 || len(env.Network.Egress) > 0 || len(env.Network.Policies) > 0)
+	if hasNetworkContent {
 		d.Network = &networkDSL{}
 		for _, ing := range env.Network.Ingress {
 			ig := ingressDSL{Name: ing.Name, Type: ing.Type}
@@ -275,6 +454,20 @@ func WriteDeploymentEnv(path string, env *domain.DeploymentEnv) error {
 				ig.Routes = append(ig.Routes, routeDSL{Path: r.Path, Service: r.Service, Port: r.Port})
 			}
 			d.Network.Ingress = append(d.Network.Ingress, ig)
+		}
+		for _, eg := range env.Network.Egress {
+			erd := egressRuleDSL{Service: eg.Service}
+			for _, t := range eg.Allow {
+				erd.Allow = append(erd.Allow, egressTargetDSL{
+					Target: t.Target, Port: t.Port, Protocol: t.Protocol,
+				})
+			}
+			d.Network.Egress = append(d.Network.Egress, erd)
+		}
+		for _, p := range env.Network.Policies {
+			d.Network.Policies = append(d.Network.Policies, networkPolicyDSL{
+				From: p.From, To: p.To, Ports: p.Ports,
+			})
 		}
 	}
 
@@ -362,4 +555,107 @@ func toResourceSpec(r *resourceDSL) *domain.ResourceSpec {
 		Storage:  r.Storage,
 		Replicas: r.Replicas,
 	}
+}
+
+func toUpdateStrategy(u *updateStrategyDSL) *domain.UpdateStrategy {
+	if u == nil {
+		return nil
+	}
+	s := &domain.UpdateStrategy{
+		Type:           u.Type,
+		MaxUnavailable: u.MaxUnavailable,
+	}
+	if u.Canary != nil {
+		s.Canary = &domain.CanarySpec{
+			Instances:         u.Canary.Instances,
+			ObservationPeriod: u.Canary.ObservationPeriod,
+			RollbackOn:        u.Canary.RollbackOn,
+		}
+	}
+	return s
+}
+
+func toScalingPolicy(s *scalingDSL) *domain.ScalingPolicy {
+	if s == nil {
+		return nil
+	}
+	p := &domain.ScalingPolicy{Min: s.Min, Max: s.Max}
+	for _, m := range s.Metrics {
+		p.Metrics = append(p.Metrics, &domain.ScalingMetric{
+			Type: m.Type, Name: m.Name, Target: m.Target,
+		})
+	}
+	return p
+}
+
+func toHealthCheck(h *healthCheckDSL) *domain.HealthCheckSpec {
+	if h == nil {
+		return nil
+	}
+	spec := &domain.HealthCheckSpec{}
+	if h.Liveness != nil {
+		spec.Liveness = toProbeSpec(h.Liveness)
+	}
+	if h.Readiness != nil {
+		spec.Readiness = toProbeSpec(h.Readiness)
+	}
+	return spec
+}
+
+func toProbeSpec(p *probeDSL) *domain.ProbeSpec {
+	if p == nil {
+		return nil
+	}
+	return &domain.ProbeSpec{
+		HTTP:             p.HTTP,
+		Interval:         p.Interval,
+		Timeout:          p.Timeout,
+		FailureThreshold: p.FailureThreshold,
+	}
+}
+
+func fromProbeSpec(p *domain.ProbeSpec) *probeDSL {
+	if p == nil {
+		return nil
+	}
+	return &probeDSL{
+		HTTP:             p.HTTP,
+		Interval:         p.Interval,
+		Timeout:          p.Timeout,
+		FailureThreshold: p.FailureThreshold,
+	}
+}
+
+func toInfraTopology(t *infraTopologyDSL) *domain.InfraTopology {
+	if t == nil {
+		return nil
+	}
+	return &domain.InfraTopology{Mode: t.Mode, Slaves: t.Slaves}
+}
+
+func toFailoverPolicy(f *failoverDSL) *domain.FailoverPolicy {
+	if f == nil {
+		return nil
+	}
+	return &domain.FailoverPolicy{Auto: f.Auto, MaxReplicationLag: f.MaxReplicationLag}
+}
+
+func toBackupPolicy(b *backupDSL) *domain.BackupPolicy {
+	if b == nil {
+		return nil
+	}
+	return &domain.BackupPolicy{Schedule: b.Schedule, Retention: b.Retention}
+}
+
+func toMonitoringAlerts(alerts []monitoringAlertDSL) []*domain.MonitoringAlert {
+	if len(alerts) == 0 {
+		return nil
+	}
+	result := make([]*domain.MonitoringAlert, 0, len(alerts))
+	for _, a := range alerts {
+		result = append(result, &domain.MonitoringAlert{
+			Metric: a.Metric, Threshold: a.Threshold, Severity: a.Severity,
+		})
+	}
+	return result
 }

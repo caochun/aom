@@ -18,10 +18,26 @@ type appArchDSL struct {
 }
 
 type serviceSpecDSL struct {
-	Name       string   `yaml:"name"`
-	Pipeline   string   `yaml:"pipeline"`
-	Repository string   `yaml:"repository"`
-	DependsOn  []string `yaml:"depends_on"`
+	Name       string            `yaml:"name"`
+	Pipeline   string            `yaml:"pipeline"`
+	Repository string            `yaml:"repository"`
+	DependsOn  []string          `yaml:"depends_on"`
+	Provides   []endpointSpecDSL `yaml:"provides,omitempty"`
+	Consumes   []consumeSpecDSL  `yaml:"consumes,omitempty"`
+}
+
+type endpointSpecDSL struct {
+	Protocol string   `yaml:"protocol"`
+	Path     string   `yaml:"path,omitempty"`
+	Exchange string   `yaml:"exchange,omitempty"`
+	Events   []string `yaml:"events,omitempty"`
+}
+
+type consumeSpecDSL struct {
+	Service  string `yaml:"service"`
+	Protocol string `yaml:"protocol"`
+	Path     string `yaml:"path,omitempty"`
+	Queue    string `yaml:"queue,omitempty"`
 }
 
 // ParseAppArchitecture reads an AppArchitecture YAML file and returns a domain.AppArchitecture.
@@ -77,12 +93,29 @@ func parseAppArchBytes(data []byte, source string) (*domain.AppArchitecture, err
 		Services:    make([]*domain.ServiceSpec, 0, len(d.Services)),
 	}
 	for _, s := range d.Services {
-		arch.Services = append(arch.Services, &domain.ServiceSpec{
+		svc := &domain.ServiceSpec{
 			Name:       s.Name,
 			Pipeline:   s.Pipeline,
 			Repository: s.Repository,
 			DependsOn:  s.DependsOn,
-		})
+		}
+		for _, p := range s.Provides {
+			svc.Provides = append(svc.Provides, &domain.EndpointSpec{
+				Protocol: p.Protocol,
+				Path:     p.Path,
+				Exchange: p.Exchange,
+				Events:   p.Events,
+			})
+		}
+		for _, c := range s.Consumes {
+			svc.Consumes = append(svc.Consumes, &domain.ConsumeSpec{
+				Service:  c.Service,
+				Protocol: c.Protocol,
+				Path:     c.Path,
+				Queue:    c.Queue,
+			})
+		}
+		arch.Services = append(arch.Services, svc)
 	}
 
 	// Validate no cyclic dependencies.
@@ -102,12 +135,29 @@ func WriteAppArchitecture(path string, arch *domain.AppArchitecture) error {
 		Description: arch.Description,
 	}
 	for _, svc := range arch.Services {
-		d.Services = append(d.Services, serviceSpecDSL{
+		sd := serviceSpecDSL{
 			Name:       svc.Name,
 			Pipeline:   svc.Pipeline,
 			Repository: svc.Repository,
 			DependsOn:  svc.DependsOn,
-		})
+		}
+		for _, p := range svc.Provides {
+			sd.Provides = append(sd.Provides, endpointSpecDSL{
+				Protocol: p.Protocol,
+				Path:     p.Path,
+				Exchange: p.Exchange,
+				Events:   p.Events,
+			})
+		}
+		for _, c := range svc.Consumes {
+			sd.Consumes = append(sd.Consumes, consumeSpecDSL{
+				Service:  c.Service,
+				Protocol: c.Protocol,
+				Path:     c.Path,
+				Queue:    c.Queue,
+			})
+		}
+		d.Services = append(d.Services, sd)
 	}
 
 	data, err := yaml.Marshal(&d)

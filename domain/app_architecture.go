@@ -12,9 +12,27 @@ type AppArchitecture struct {
 // ServiceSpec defines a single service within the application architecture.
 type ServiceSpec struct {
 	Name       string
-	Pipeline   string   // name of the pipeline template to use for building this service
-	Repository string   // git repository URL
-	DependsOn  []string // names of services this service depends on (must be deployed first)
+	Pipeline   string          // name of the pipeline template to use for building this service
+	Repository string          // git repository URL
+	DependsOn  []string        // names of services this service depends on (must be deployed first)
+	Provides   []*EndpointSpec // interfaces this service exposes (HTTP, gRPC, AMQP events)
+	Consumes   []*ConsumeSpec  // runtime dependencies on other services or infrastructure
+}
+
+// EndpointSpec describes an interface a service exposes to other services.
+type EndpointSpec struct {
+	Protocol string   // http | grpc | amqp
+	Path     string   // HTTP/gRPC path pattern, e.g. /api/billing/**
+	Exchange string   // AMQP exchange name (for event publishing)
+	Events   []string // event names published on the exchange
+}
+
+// ConsumeSpec describes a runtime dependency on another service or infrastructure.
+type ConsumeSpec struct {
+	Service  string // target service name or infrastructure dependency name
+	Protocol string // http | grpc | amqp
+	Path     string // HTTP/gRPC path consumed
+	Queue    string // AMQP queue name (for event consumption)
 }
 
 // TopologicalOrder returns services sorted so that each service appears after

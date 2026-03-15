@@ -31,24 +31,16 @@ type GraphData struct {
 	Edges []Edge `json:"edges"`
 }
 
-// column x positions (left edge of node)
-const (
-	colService     = 30.0
-	colDeliverable = 300.0
-	colCompute     = 570.0
-	colInfra       = 840.0
-
-	nodeWidth       = 240.0
-	rowHeightSvc    = 160.0
-	rowHeightInfra  = 140.0
-	startY          = 60.0
-)
-
 var bindingRefRe = regexp.MustCompile(`\$\{(\w[\w-]*)\.[^}]+\}`)
 
-// BuildGraph constructs GraphData from the three DSL models.
-// pipelines may be nil (only used to look up pipeline names).
-// env may be nil — in that case only architecture nodes (services, deliverables, dependencies) are returned.
+// BuildGraph constructs a runtime service map from the three DSL models.
+//
+// The graph has three layers:
+//   - Ingress (top): gateway/load-balancer entry points
+//   - Services (middle): application services with compute info merged in
+//   - Infrastructure (bottom): databases, caches, message queues
+//
+// Edge types: route (ingress→service), dependsOn (service→service), binding (service→infra)
 func BuildGraph(
 	arch *domain.AppArchitecture,
 	env *domain.DeploymentEnv,
@@ -57,165 +49,124 @@ func BuildGraph(
 	var nodes []Node
 	var edges []Edge
 
-	// ----- topological order for column-1 y positioning -----
+	// topological order for service positioning
 	ordered, err := arch.TopologicalOrder()
 	if err != nil {
-		// fallback: original order
 		ordered = arch.Services
 	}
 
-	// map service name → y position (col 1 & 2 & 3 share same y)
-	svcY := make(map[string]float64, len(ordered))
-	for i, svc := range ordered {
-		svcY[svc.Name] = startY + float64(i)*rowHeightSvc
-	}
-
-	// ----- column 1: Service nodes + depends_on edges -----
+	// ── Services ──────────────────────────────────────────────────────────
 	for _, svc := range ordered {
-		y := svcY[svc.Name]
+		data := map[string]any{
+			"name":       svc.Name,
+			"pipeline":   svc.Pipeline,
+			"repository": svc.Repository,
+		}
+
+		// merge deploy/compute data if env is available
+		if env != nil {
+			if spec := env.FindServiceSpec(svc.Name); spec != nil {
+				data["version"] = spec.Version
+				data["accepts"] = spec.Accepts
+				if spec.Compute != nil {
+					data["computeType"] = spec.Compute.Type
+					if spec.Compute.Resources != nil {
+						data["cpu"] = spec.Compute.Resources.CPU
+						data["memory"] = spec.Compute.Resources.Memory
+						data["replicas"] = spec.Compute.Resources.Replicas
+					}
+					data["ports"] = spec.Compute.Ports
+				}
+				if spec.UpdateStrategy != nil {
+					us := map[string]any{"type": spec.UpdateStrategy.Type}
+					if spec.UpdateStrategy.MaxUnavailable > 0 {
+						us["max_unavailable"] = spec.UpdateStrategy.MaxUnavailable
+					}
+					if spec.UpdateStrategy.Canary != nil {
+						us["canary"] = map[string]any{
+							"instances":          spec.UpdateStrategy.Canary.Instances,
+							"observation_period": spec.UpdateStrategy.Canary.ObservationPeriod,
+							"rollback_on":        spec.UpdateStrategy.Canary.RollbackOn,
+						}
+					}
+					data["update_strategy"] = us
+				}
+				if spec.Scaling != nil {
+					data["scaling"] = map[string]any{
+						"min": spec.Scaling.Min,
+						"max": spec.Scaling.Max,
+					}
+				}
+				if spec.HealthCheck != nil {
+					hc := map[string]any{}
+					if spec.HealthCheck.Liveness != nil {
+						hc["liveness"] = spec.HealthCheck.Liveness.HTTP
+					}
+					if spec.HealthCheck.Readiness != nil {
+						hc["readiness"] = spec.HealthCheck.Readiness.HTTP
+					}
+					data["health_check"] = hc
+				}
+			}
+		}
+
 		nodes = append(nodes, Node{
 			ID:   "svc-" + svc.Name,
 			Type: "service",
-			X:    colService,
-			Y:    y,
-			Data: map[string]any{
-				"name":       svc.Name,
-				"pipeline":   svc.Pipeline,
-				"repository": svc.Repository,
-			},
+			Data: data,
 		})
+
+		// dependsOn edges (service → service)
 		for _, dep := range svc.DependsOn {
 			edges = append(edges, Edge{
-				ID:     fmt.Sprintf("dep-%s-%s", dep, svc.Name),
+				ID:     fmt.Sprintf("dep-%s-%s", svc.Name, dep),
 				Type:   "dependsOn",
-				Source: "svc-" + dep,
-				Target: "svc-" + svc.Name,
+				Source: "svc-" + svc.Name,
+				Target: "svc-" + dep,
 			})
 		}
 	}
 
-	// ----- column 2: Deliverable nodes + pipeline edges -----
-	// ----- column 3: Compute nodes + provision edges -----
-	for _, svc := range ordered {
-		y := svcY[svc.Name]
-
-		// find deploy spec for this service (nil-safe when env is nil)
-		var deploySpec *domain.ServiceDeploySpec
-		if env != nil {
-			deploySpec = env.FindServiceSpec(svc.Name)
-		}
-		artifactType := ""
-		if deploySpec != nil {
-			artifactType = deploySpec.Accepts
-		}
-
-		// pipeline name for label
-		pipelineName := svc.Pipeline
-
-		// deliverable node
-		nodes = append(nodes, Node{
-			ID:   "del-" + svc.Name,
-			Type: "deliverable",
-			X:    colDeliverable,
-			Y:    y,
-			Data: map[string]any{
-				"service":      svc.Name,
-				"artifactType": artifactType,
-				"pipeline":     pipelineName,
-			},
-		})
-
-		// pipeline edge: service → deliverable
-		edges = append(edges, Edge{
-			ID:     "pipe-" + svc.Name,
-			Type:   "pipeline",
-			Source: "svc-" + svc.Name,
-			Target: "del-" + svc.Name,
-			Label:  pipelineName,
-		})
-
-		// compute node
-		if deploySpec != nil {
-			computeData := map[string]any{
-				"name":        svc.Name,
-				"computeType": "",
-				"accepts":     artifactType,
-				"cpu":         "",
-				"memory":      "",
-				"replicas":    1,
-			}
-			if deploySpec.Compute != nil {
-				computeData["computeType"] = deploySpec.Compute.Type
-				if deploySpec.Compute.Resources != nil {
-					computeData["cpu"] = deploySpec.Compute.Resources.CPU
-					computeData["memory"] = deploySpec.Compute.Resources.Memory
-					if deploySpec.Compute.Resources.Replicas > 0 {
-						computeData["replicas"] = deploySpec.Compute.Resources.Replicas
-					}
-				}
-			}
-			nodes = append(nodes, Node{
-				ID:   "cmp-" + svc.Name,
-				Type: "compute",
-				X:    colCompute,
-				Y:    y,
-				Data: computeData,
-			})
-
-			// provision edge: deliverable → compute
-			// via label: derive from compute type
-			via := computeTypeToVia(deploySpec.Compute)
-			edges = append(edges, Edge{
-				ID:     "prov-" + svc.Name,
-				Type:   "provision",
-				Source: "del-" + svc.Name,
-				Target: "cmp-" + svc.Name,
-				Label:  via,
-			})
-		}
-	}
-
-	// When env is nil, skip infra/ingress/binding/route sections
 	if env == nil {
 		return GraphData{Nodes: nodes, Edges: edges}
 	}
 
-	// ----- column 4: Infra nodes -----
-	infraY := make(map[string]float64, len(env.Dependencies))
-	for i, dep := range env.Dependencies {
-		y := startY + float64(i)*rowHeightInfra
-		infraY[dep.Name] = y
-
+	// ── Infrastructure ────────────────────────────────────────────────────
+	for _, dep := range env.Dependencies {
 		via := ""
 		if dep.Provision != nil {
 			via = string(dep.Provision.Via)
 		}
+		topoMode := ""
+		topoSlaves := 0
+		if dep.Topology != nil {
+			topoMode = dep.Topology.Mode
+			topoSlaves = dep.Topology.Slaves
+		}
 		nodes = append(nodes, Node{
 			ID:   "inf-" + dep.Name,
 			Type: "infra",
-			X:    colInfra,
-			Y:    y,
 			Data: map[string]any{
-				"name":         dep.Name,
-				"resourceType": dep.Type,
-				"via":          via,
+				"name":     dep.Name,
+				"type":     dep.Type,
+				"provision": via,
+				"topology": topoMode,
+				"slaves":   topoSlaves,
 			},
 		})
 	}
 
-	// ----- column 4: Ingress nodes (after infra) -----
-	ingressStartY := startY + float64(len(env.Dependencies))*rowHeightInfra
-	if len(env.Dependencies) > 0 {
-		ingressStartY += 20 // extra gap
-	}
-	ingressY := make(map[string]float64)
+	// ── Ingress ───────────────────────────────────────────────────────────
 	if env.Network != nil {
-		for i, ing := range env.Network.Ingress {
-			y := ingressStartY + float64(i)*rowHeightInfra
-
-			ingressY[ing.Name] = y
-
-			routes := make([]map[string]any, 0, len(ing.Routes))
+		for _, ing := range env.Network.Ingress {
+			routeCount := len(ing.Routes)
+			bindData := map[string]any{}
+			if ing.Bind != nil {
+				bindData["http"] = ing.Bind.HTTP
+				bindData["https"] = ing.Bind.HTTPS
+				bindData["ip"] = ing.Bind.IP
+			}
+			routes := make([]map[string]any, 0, routeCount)
 			for _, r := range ing.Routes {
 				routes = append(routes, map[string]any{
 					"path":    r.Path,
@@ -223,85 +174,92 @@ func BuildGraph(
 					"port":    r.Port,
 				})
 			}
-
-			bindData := map[string]any{}
-			if ing.Bind != nil {
-				bindData["http"] = ing.Bind.HTTP
-				bindData["https"] = ing.Bind.HTTPS
-				bindData["ip"] = ing.Bind.IP
-			}
-
 			nodes = append(nodes, Node{
 				ID:   "ing-" + ing.Name,
 				Type: "ingress",
-				X:    colInfra,
-				Y:    y,
 				Data: map[string]any{
-					"name":        ing.Name,
-					"ingressType": ing.Type,
-					"bind":        bindData,
-					"routes":      routes,
+					"name":   ing.Name,
+					"type":   ing.Type,
+					"bind":   bindData,
+					"routes": routes,
 				},
 			})
-		}
-	}
 
-	// ----- binding edges: compute → infra -----
-	// parse ${infraName.field} references from bindings
-	for _, binding := range env.Bindings {
-		referencedInfra := extractInfraRefs(binding.Env)
-		for infraName := range referencedInfra {
-			edgeID := fmt.Sprintf("bind-%s-%s", binding.Service, infraName)
-			edges = append(edges, Edge{
-				ID:     edgeID,
-				Type:   "binding",
-				Source: "cmp-" + binding.Service,
-				Target: "inf-" + infraName,
-			})
-		}
-	}
-
-	// ----- route edges: ingress → compute -----
-	if env.Network != nil {
-		for _, ing := range env.Network.Ingress {
-			seenRoutes := make(map[string]bool)
+			// route edges (ingress → service)
+			seen := make(map[string]bool)
 			for _, route := range ing.Routes {
-				key := ing.Name + "-" + route.Service
-				if seenRoutes[key] {
+				if seen[route.Service] {
 					continue
 				}
-				seenRoutes[key] = true
+				seen[route.Service] = true
 				edges = append(edges, Edge{
 					ID:     fmt.Sprintf("route-%s-%s", ing.Name, route.Service),
 					Type:   "route",
 					Source: "ing-" + ing.Name,
-					Target: "cmp-" + route.Service,
+					Target: "svc-" + route.Service,
 					Label:  route.Path,
 				})
 			}
 		}
 	}
 
-	return GraphData{Nodes: nodes, Edges: edges}
-}
+	// ── Egress (service → external) ──────────────────────────────────────
+	if env.Network != nil {
+		seenExternal := make(map[string]bool)
+		for _, eg := range env.Network.Egress {
+			for _, allow := range eg.Allow {
+				// Create external node if not already created
+				extID := "ext-" + allow.Target
+				if !seenExternal[allow.Target] {
+					seenExternal[allow.Target] = true
+					nodes = append(nodes, Node{
+						ID:   extID,
+						Type: "external",
+						Data: map[string]any{
+							"name":     allow.Target,
+							"port":     allow.Port,
+							"protocol": allow.Protocol,
+						},
+					})
+				}
+				// Egress edge: service → external
+				edges = append(edges, Edge{
+					ID:     fmt.Sprintf("egress-%s-%s", eg.Service, allow.Target),
+					Type:   "egress",
+					Source: "svc-" + eg.Service,
+					Target: extID,
+					Label:  fmt.Sprintf("%s:%d", allow.Protocol, allow.Port),
+				})
+			}
+		}
+	}
 
-// computeTypeToVia maps compute type string to a via label for the provision edge.
-func computeTypeToVia(compute *domain.ComputeSpec) string {
-	if compute == nil {
-		return ""
+	// ── Binding edges (service → infra) ───────────────────────────────────
+	for _, binding := range env.Bindings {
+		for _, req := range binding.Requires {
+			edges = append(edges, Edge{
+				ID:     fmt.Sprintf("bind-%s-%s", binding.Service, req.Dependency),
+				Type:   "binding",
+				Source: "svc-" + binding.Service,
+				Target: "inf-" + req.Dependency,
+				Label:  req.Protocol,
+			})
+		}
+		// fallback: parse ${infraName.field} if no explicit requires
+		if len(binding.Requires) == 0 {
+			refs := extractInfraRefs(binding.Env)
+			for infraName := range refs {
+				edges = append(edges, Edge{
+					ID:     fmt.Sprintf("bind-%s-%s", binding.Service, infraName),
+					Type:   "binding",
+					Source: "svc-" + binding.Service,
+					Target: "inf-" + infraName,
+				})
+			}
+		}
 	}
-	switch compute.Type {
-	case "docker-container":
-		return "docker"
-	case "kubernetes-pod":
-		return "k8s"
-	case "nginx-static":
-		return "nginx"
-	case "vm":
-		return "vm"
-	default:
-		return compute.Type
-	}
+
+	return GraphData{Nodes: nodes, Edges: edges}
 }
 
 // extractInfraRefs parses env-value templates and returns unique infra resource names referenced.

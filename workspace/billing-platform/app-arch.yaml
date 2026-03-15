@@ -1,0 +1,50 @@
+kind: AppArchitecture
+name: billing-platform
+description: 电费营销微服务系统
+
+services:
+  - name: user-service
+    pipeline: java-springboot
+    repository: https://git.energyco.internal/billing/user-service.git
+    provides:
+      - protocol: http
+        path: /api/users/**
+
+  - name: billing-service
+    pipeline: java-springboot
+    repository: https://git.energyco.internal/billing/billing-service.git
+    depends_on: [user-service]
+    provides:
+      - protocol: http
+        path: /api/billing/**
+      - protocol: amqp
+        exchange: billing-events
+        events: [BillGenerated, PaymentReceived]
+    consumes:
+      - service: user-service
+        protocol: http
+        path: /api/users/{id}
+      - service: rabbitmq
+        protocol: amqp
+        queue: order-events
+
+  - name: bill-service
+    pipeline: java-springboot
+    repository: https://git.energyco.internal/billing/bill-service.git
+    depends_on: [billing-service]
+    provides:
+      - protocol: http
+        path: /api/bills/**
+    consumes:
+      - service: billing-service
+        protocol: http
+        path: /api/billing/{id}
+
+  - name: notification-service
+    pipeline: java-springboot
+    repository: https://git.energyco.internal/billing/notification-service.git
+    depends_on: [bill-service]
+    consumes:
+      - service: rabbitmq
+        protocol: amqp
+        queue: billing-events

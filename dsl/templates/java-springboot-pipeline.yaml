@@ -1,6 +1,6 @@
 kind: AppPipeline
-name: java-webapp-pipeline
-description: Java Web 应用标准构建流水线，支持 Maven 构建和 Docker 镜像打包
+name: java-springboot
+description: Spring Boot 微服务标准构建流水线，支持 Maven 构建和 Docker 镜像打包
 
 stages:
   - id: source-code
@@ -50,8 +50,6 @@ stages:
         imageTag: latest
         buildContext: ""
 
-# Pipeline 可以在任意 deliverable 处停止；
-# 部署环境通过 accepts 字段声明需要哪种形态。
 deliverables:
   - jar-file
   - docker-image

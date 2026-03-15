@@ -29,7 +29,7 @@ func main() {
 	router := api.SetupRouter(handler, *webRoot)
 
 	addr := fmt.Sprintf(":%s", *port)
-	fmt.Printf("ALM Server 启动于 http://localhost%s\n", addr)
+	fmt.Printf("AOM Server 启动于 http://localhost%s\n", addr)
 	fmt.Printf("  workspace: %s\n", *workspaceRoot)
 	fmt.Printf("  pipelines: %s\n", *pipelinesDir)
 	if *webRoot != "" {

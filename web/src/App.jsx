@@ -1,150 +1,115 @@
-import { useState, useEffect } from 'react'
-import { listApps, listEnvs, getGraph } from './services/api'
-import ArchGraph from './components/ArchGraph'
-import PlanView from './components/PlanView'
-import ApplyView from './components/ApplyView'
-import StateView from './components/StateView'
-
-const TABS = [
-  { id: 'architecture', label: 'Architecture' },
-  { id: 'plan',         label: 'Plan' },
-  { id: 'apply',        label: 'Apply' },
-  { id: 'state',        label: 'State' },
-]
+import { useState, useEffect, useCallback } from 'react'
+import Sidebar from './components/Sidebar'
+import TopBar from './components/TopBar'
+import Overview from './components/Overview'
+import Topology from './components/Topology'
+import Reconciliation from './components/Reconciliation'
+import Timeline from './components/Timeline'
+import Policies from './components/Policies'
+import Changes from './components/Changes'
+import { listApps, listEnvs } from './services/api'
 
 export default function App() {
+  const [activeView, setActiveView] = useState('overview')
   const [apps, setApps] = useState([])
   const [envs, setEnvs] = useState([])
   const [selectedApp, setSelectedApp] = useState('')
   const [selectedEnv, setSelectedEnv] = useState('')
-  const [graphData, setGraphData] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [activeTab, setActiveTab] = useState('architecture')
-  const [planData, setPlanData] = useState(null)
 
   // Load app list on mount
   useEffect(() => {
     listApps()
-      .then(data => {
-        setApps(data)
-        if (data.length > 0) setSelectedApp(data[0])
-      })
-      .catch(() => setError('Failed to load app list'))
+      .then(setApps)
+      .catch(() => setApps([]))
   }, [])
 
   // Load env list when app changes
   useEffect(() => {
-    if (!selectedApp) return
-    setSelectedEnv('')
-    setGraphData(null)
-    setError('')
-    setPlanData(null)
-    setActiveTab('architecture')
+    if (!selectedApp) {
+      setEnvs([])
+      setSelectedEnv('')
+      return
+    }
     listEnvs(selectedApp)
-      .then(data => {
-        setEnvs(data)
-        if (data.length > 0) setSelectedEnv(data[0])
+      .then(list => {
+        setEnvs(list)
+        setSelectedEnv(list.length === 1 ? list[0] : '')
       })
-      .catch(() => setError('Failed to load env list'))
+      .catch(() => setEnvs([]))
   }, [selectedApp])
 
-  // Load graph when app+env both selected
+  // Auto-select first app
   useEffect(() => {
-    if (!selectedApp || !selectedEnv) return
-    setLoading(true)
-    setError('')
-    setPlanData(null)
-    getGraph(selectedApp, selectedEnv)
-      .then(data => {
-        setGraphData(data)
-        setLoading(false)
-      })
-      .catch(err => {
-        setError('Failed to load graph: ' + (err.response?.data?.error || err.message))
-        setLoading(false)
-      })
-  }, [selectedApp, selectedEnv])
+    if (apps.length > 0 && !selectedApp) {
+      setSelectedApp(apps[0])
+    }
+  }, [apps])
 
-  const handleApply = (plan) => {
-    setPlanData(plan)
-    setActiveTab('apply')
-  }
-
-  const handleApplyDone = () => {
-    setActiveTab('state')
-  }
+  const handleAppChange = useCallback((app) => {
+    setSelectedApp(app)
+    setSelectedEnv('')
+  }, [])
 
   const ready = selectedApp && selectedEnv
 
-  return (
-    <>
-      <div className="toolbar">
-        <h1>ALM</h1>
-        <div className="toolbar-divider" />
-
-        <label>App</label>
-        <select
-          value={selectedApp}
-          onChange={e => setSelectedApp(e.target.value)}
-        >
-          {apps.map(a => <option key={a} value={a}>{a}</option>)}
-        </select>
-
-        <label>Env</label>
-        <select
-          value={selectedEnv}
-          onChange={e => setSelectedEnv(e.target.value)}
-          disabled={envs.length === 0}
-        >
-          {envs.map(e => <option key={e} value={e}>{e}</option>)}
-        </select>
-      </div>
-
-      {/* Tab bar */}
-      <div className="tab-bar">
-        {TABS.map(tab => (
-          <button
-            key={tab.id}
-            className={`tab-item ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => setActiveTab(tab.id)}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Content area */}
-      <div className="content-area">
-        {activeTab === 'architecture' && (
-          <div className="graph-container">
-            {loading && <div className="state-message">Loading...</div>}
-            {!loading && error && <div className="state-message error">{error}</div>}
-            {!loading && !error && !graphData && (
-              <div className="state-message">Select an app and environment</div>
-            )}
-            {!loading && !error && graphData && (
-              <ArchGraph data={graphData} />
-            )}
+  const renderView = () => {
+    // Changes view only needs app, not env
+    if (activeView === 'changes') {
+      if (!selectedApp) {
+        return (
+          <div className="flex-1 flex items-center justify-center text-gray-500 text-sm">
+            请选择应用以查看变更管理
           </div>
-        )}
+        )
+      }
+      return <Changes app={selectedApp} />
+    }
 
-        {activeTab === 'plan' && ready && (
-          <PlanView app={selectedApp} env={selectedEnv} onApply={handleApply} />
-        )}
+    if (!ready) {
+      return (
+        <div className="flex-1 flex items-center justify-center text-gray-500 text-sm">
+          请选择应用和环境以查看运维状态
+        </div>
+      )
+    }
 
-        {activeTab === 'apply' && ready && (
-          <ApplyView app={selectedApp} env={selectedEnv} plan={planData} onDone={handleApplyDone} />
-        )}
+    const props = { app: selectedApp, env: selectedEnv, onNavigate: setActiveView }
 
-        {activeTab === 'state' && ready && (
-          <StateView app={selectedApp} env={selectedEnv} />
-        )}
+    switch (activeView) {
+      case 'overview':
+        return <Overview {...props} />
+      case 'topology':
+        return <Topology {...props} />
+      case 'reconciliation':
+        return <Reconciliation {...props} />
+      case 'timeline':
+        return <Timeline {...props} />
+      case 'policies':
+        return <Policies {...props} />
+      default:
+        return null
+    }
+  }
 
-        {!ready && activeTab !== 'architecture' && (
-          <div className="state-message">Select an app and environment first</div>
-        )}
+  return (
+    <div className="flex h-full">
+      <Sidebar activeView={activeView} onViewChange={setActiveView} />
+      <div className="flex-1 flex flex-col min-w-0">
+        <TopBar
+          activeView={activeView}
+          app={selectedApp}
+          env={selectedEnv}
+          apps={apps}
+          envs={envs}
+          onAppChange={handleAppChange}
+          onEnvChange={setSelectedEnv}
+        />
+        <main className="flex-1 overflow-auto">
+          <div className="view-enter h-full" key={activeView}>
+            {renderView()}
+          </div>
+        </main>
       </div>
-    </>
+    </div>
   )
 }

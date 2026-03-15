@@ -1,0 +1,248 @@
+kind: DeploymentEnv
+name: billing-prod
+environment: prod
+app: billing-platform
+
+services:
+  - name: user-service
+    accepts: docker-image
+    version: v1.4.2
+    compute:
+      type: docker-container
+      resources:
+        cpu: "2"
+        memory: 4Gi
+        replicas: 3
+      ports: [8081]
+    update_strategy:
+      type: rolling
+      max_unavailable: 1
+    health_check:
+      liveness:
+        http: /actuator/health
+        interval: 10s
+        timeout: 5s
+        failure_threshold: 3
+      readiness:
+        http: /actuator/health/readiness
+        interval: 5s
+
+  - name: billing-service
+    accepts: docker-image
+    version: v2.3.0
+    compute:
+      type: docker-container
+      resources:
+        cpu: "4"
+        memory: 8Gi
+        replicas: 3
+      ports: [8082]
+    update_strategy:
+      type: rolling
+      max_unavailable: 1
+      canary:
+        instances: 1
+        observation_period: 10m
+        rollback_on:
+          - "error_rate > 1%"
+          - "p99 > 3000ms"
+    scaling:
+      min: 3
+      max: 10
+      metrics:
+        - type: cpu
+          target: "70%"
+        - type: custom
+          name: qps
+          target: "800"
+    health_check:
+      liveness:
+        http: /actuator/health
+        interval: 10s
+        timeout: 5s
+        failure_threshold: 3
+      readiness:
+        http: /actuator/health/readiness
+        interval: 5s
+
+  - name: bill-service
+    accepts: docker-image
+    version: v1.8.0
+    compute:
+      type: docker-container
+      resources:
+        cpu: "2"
+        memory: 4Gi
+        replicas: 2
+      ports: [8083]
+    update_strategy:
+      type: rolling
+      max_unavailable: 1
+    health_check:
+      liveness:
+        http: /actuator/health
+        interval: 10s
+
+  - name: notification-service
+    accepts: docker-image
+    version: v1.2.1
+    compute:
+      type: docker-container
+      resources:
+        cpu: "1"
+        memory: 2Gi
+        replicas: 2
+      ports: [8084]
+    update_strategy:
+      type: rolling
+      max_unavailable: 1
+
+dependencies:
+  - name: mysql-user
+    type: mysql:8.0
+    provision:
+      via: docker
+      image: mysql:8.0
+      env:
+        MYSQL_ROOT_PASSWORD: "${vault.mysql-user-root-pwd}"
+        MYSQL_DATABASE: user_db
+    topology:
+      mode: master-slave
+      slaves: 1
+    failover:
+      auto: true
+      max_replication_lag: 10s
+    backup:
+      schedule: "0 2 * * *"
+      retention: 7d
+    monitoring:
+      - metric: connections_used_ratio
+        threshold: "90%"
+        severity: critical
+
+  - name: mysql-billing
+    type: mysql:8.0
+    provision:
+      via: docker
+      image: mysql:8.0
+      env:
+        MYSQL_ROOT_PASSWORD: "${vault.mysql-billing-root-pwd}"
+        MYSQL_DATABASE: billing_db
+    topology:
+      mode: master-slave
+      slaves: 1
+    failover:
+      auto: true
+      max_replication_lag: 10s
+    backup:
+      schedule: "0 2 * * *"
+      retention: 7d
+
+  - name: redis-cache
+    type: redis:7
+    provision:
+      via: docker
+      image: redis:7-alpine
+    topology:
+      mode: master-slave
+      slaves: 1
+    failover:
+      auto: true
+      max_replication_lag: 5s
+    monitoring:
+      - metric: mem_fragmentation_ratio
+        threshold: "1.5"
+        severity: warning
+      - metric: connected_clients
+        threshold: "90%"
+        severity: critical
+
+  - name: rabbitmq
+    type: rabbitmq:3.12
+    provision:
+      via: docker
+      image: rabbitmq:3.12-management
+      env:
+        RABBITMQ_DEFAULT_USER: admin
+        RABBITMQ_DEFAULT_PASS: "${vault.rabbitmq-pwd}"
+    topology:
+      mode: cluster
+
+bindings:
+  - service: user-service
+    requires:
+      - dependency: mysql-user
+        protocol: jdbc
+        verify: "SELECT 1"
+        timeout: 10s
+      - dependency: redis-cache
+        protocol: redis
+        verify: PING
+        timeout: 5s
+    env:
+      SPRING_DATASOURCE_URL: "jdbc:mysql://${mysql-user.host}:${mysql-user.config.port}/user_db"
+      SPRING_DATASOURCE_PASSWORD: "${vault.mysql-user-root-pwd}"
+      SPRING_REDIS_HOST: "${redis-cache.host}"
+
+  - service: billing-service
+    requires:
+      - dependency: mysql-billing
+        protocol: jdbc
+        verify: "SELECT 1"
+        timeout: 10s
+      - dependency: redis-cache
+        protocol: redis
+        verify: PING
+      - dependency: rabbitmq
+        protocol: amqp
+        verify: "LIST QUEUES"
+        timeout: 10s
+    env:
+      SPRING_DATASOURCE_URL: "jdbc:mysql://${mysql-billing.host}:${mysql-billing.config.port}/billing_db"
+      SPRING_DATASOURCE_PASSWORD: "${vault.mysql-billing-root-pwd}"
+      SPRING_REDIS_HOST: "${redis-cache.host}"
+      SPRING_RABBITMQ_HOST: "${rabbitmq.host}"
+
+  - service: notification-service
+    requires:
+      - dependency: rabbitmq
+        protocol: amqp
+        verify: "LIST QUEUES"
+        timeout: 10s
+    env:
+      SPRING_RABBITMQ_HOST: "${rabbitmq.host}"
+      SMS_GATEWAY_URL: "http://sms-gateway.internal:9090"
+
+network:
+  ingress:
+    - name: main-gateway
+      type: nginx
+      bind:
+        ip: "0.0.0.0"
+        http: 80
+        https: 443
+      routes:
+        - path: /api/users
+          service: user-service
+          port: 8081
+        - path: /api/billing
+          service: billing-service
+          port: 8082
+        - path: /api/bills
+          service: bill-service
+          port: 8083
+  egress:
+    - service: notification-service
+      allow:
+        - target: sms-gateway.internal
+          port: 9090
+          protocol: http
+    - service: billing-service
+      allow: []
+  policies:
+    - from: bill-service
+      to: [billing-service]
+      ports: [8082]
+    - from: notification-service
+      to: [billing-service]
+      ports: [8082]
